@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
-import { mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
+import { accessSync, constants, existsSync } from "node:fs";
+import { chmod, copyFile, mkdir, readdir, rename, rm, stat, utimes } from "node:fs/promises";
 import path from "node:path";
 import { ensureComponent } from "./bootstrap.js";
 import { config } from "./config.js";
@@ -58,14 +58,55 @@ export function holdDuring<T>(job: Promise<T>): Promise<T> {
   return p;
 }
 
+const COOKIE_FLAGS = new Set(["--cookies", "--cookie", "-j"]);
+
+function isWritable(file: string): boolean {
+  try {
+    accessSync(file, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * yt-dlp saves session cookies back to the cookie file after every run, which fails on a read-only file
+ * (cookies from a Kubernetes Secret or a read-only Docker volume, for instance). Serve a writable copy of
+ * it in that case, refreshed before each run so updates to the original are picked up.
+ */
+async function extraArgs(): Promise<string[]> {
+  const args = [...config.ytdlpExtraArgs];
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i].split("=")[0];
+    if (!COOKIE_FLAGS.has(flag)) continue;
+    const file = args[i].includes("=") ? args[i].split("=").slice(1).join("=") : args[i + 1];
+    if (!file || isWritable(file)) break;
+    try {
+      const copy = path.join(config.cacheDir, "cookies.txt");
+      await mkdir(config.cacheDir, { recursive: true });
+      const tmp = `${copy}.${process.pid}.${Date.now()}`;
+      await copyFile(file, tmp);
+      await chmod(tmp, 0o600);
+      await rename(tmp, copy);
+      if (args[i].includes("=")) args[i] = `${flag}=${copy}`;
+      else args[i + 1] = copy;
+    } catch {
+      // Let yt-dlp try the original path and report its own error.
+    }
+    break;
+  }
+  return args;
+}
+
 async function run(args: string[], timeoutMs: number): Promise<string> {
   if (maintenance) await maintenance.catch(() => {});
   const { ytdlp, env } = tools();
   if (!ytdlp) {
     throw new HttpError(503, msg("ytdlpMissing"), "tool_missing");
   }
+  const extra = await extraArgs();
   return new Promise((resolve, reject) => {
-    const child = spawn(ytdlp, [...config.ytdlpExtraArgs, ...args], { windowsHide: true, env });
+    const child = spawn(ytdlp, [...extra, ...args], { windowsHide: true, env });
     let stdout = "";
     let stderr = "";
     const timer = setTimeout(() => {
